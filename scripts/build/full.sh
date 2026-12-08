@@ -11,6 +11,7 @@ set -Eeuo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/../lib/workspace.sh"
 source "$SCRIPT_DIR/../lib/build-cache.sh"
+source "$SCRIPT_DIR/../lib/gcc16-mingw.sh"
 FULL_RECIPES_DIR="$SCRIPT_DIR/../recipes/full"
 
 # Existing generated paths are deliberately retained for incremental cache compatibility.
@@ -26,6 +27,7 @@ TOOLCHAIN_BIN="${TOOLCHAIN_BIN:-$TOOLCHAIN_ROOT/bin}"
 XPACK_MINGW_ROOT="${XPACK_MINGW_ROOT:-$TOOLCHAIN_ROOT/xpack-mingw-w64-gcc}"
 XPACK_MINGW_REPO="${XPACK_MINGW_REPO:-xpack-dev-tools/mingw-w64-gcc-xpack}"
 XPACK_MINGW_VERSION="${XPACK_MINGW_VERSION:-latest}"
+GCC16_MINGW_DIR="${GCC16_MINGW_DIR:-$ROOT/toolchains/gcc16-mingw}"
 LLVM_MINGW_ROOT="${LLVM_MINGW_ROOT:-$TOOLCHAIN_ROOT/llvm-mingw}"
 LLVM_MINGW_REPO="${LLVM_MINGW_REPO:-mstorsjo/llvm-mingw}"
 LLVM_MINGW_VERSION="${LLVM_MINGW_VERSION:-latest}"
@@ -61,6 +63,9 @@ INLINE_FLAGS="${INLINE_FLAGS:--finline-functions}"
 SECTION_GC_ENABLE="${SECTION_GC_ENABLE:-1}"
 LTO_ENABLE="${LTO_ENABLE:-1}"
 CFG_ENABLE="${CFG_ENABLE:-1}"
+if [[ "$TOOLCHAIN_FLAVOR" == gcc16-mingw ]]; then
+  LTO_FLAGS="${LTO_FLAGS:--flto=auto}"
+fi
 LTO_FLAGS="${LTO_FLAGS:--flto=thin}"
 CPU_FLAGS="${CPU_FLAGS:--march=x86-64-v3 -mtune=generic}"
 
@@ -91,6 +96,7 @@ declare -A URLS=(
   [brotli]="https://github.com/google/brotli.git"
   [dav1d]="https://code.videolan.org/videolan/dav1d.git"
   [svtav1]="https://github.com/AOMediaCodec/SVT-AV1"
+  [vvenc]="https://github.com/fraunhoferhhi/vvenc.git"
   [libvpl]="https://github.com/intel/libvpl.git"
   [x264]="https://github.com/mirror/x264.git"
   [x265]="https://bitbucket.org/multicoreware/x265_git.git"
@@ -147,6 +153,7 @@ declare -A TAG_REGEX=(
   [brotli]='^v?[0-9]+(\.[0-9]+)*$'
   [dav1d]='^[0-9]+(\.[0-9]+)*$'
   [svtav1]='main'
+  [vvenc]='master'
   [libvpl]='^v2\.[0-9]+(\.[0-9]+)*$'
   [x264]='stable|master'
   [x265]='^[0-9]+\.[0-9]+(\.[0-9]+)*$|^v[0-9]+\.[0-9]+(\.[0-9]+)*$'
@@ -230,6 +237,7 @@ STAGES=(
   "jxrlib"
   "dav1d"
   "svtav1"
+  "vvenc"
   "libvpl"
   "x264"
   "x265"
@@ -669,6 +677,9 @@ toolchain_ready() {
     xpack-mingw64-gcc)
       [[ -x "$XPACK_MINGW_ROOT/bin/$TARGET-gcc" && -x "$XPACK_MINGW_ROOT/bin/$TARGET-g++" ]] || return 1
       ;;
+    gcc16-mingw)
+      gcc16_mingw_prefix >/dev/null 2>&1 || return 1
+      ;;
     system)
       command -v "$TARGET-gcc" >/dev/null 2>&1 || return 1
       command -v "$TARGET-g++" >/dev/null 2>&1 || return 1
@@ -679,6 +690,14 @@ toolchain_ready() {
 }
 
 run_tool() {
+  if (( $# )); then
+    if [[ $# != 1 || "$1" != gcc16 ]]; then
+      echo 'Usage: ./ffmpeg.sh tool [gcc16]' >&2
+      return 2
+    fi
+    install_gcc16_mingw
+    return
+  fi
   echo "===> [子命令: tool] 检测与安装构建工具链..."
   if [[ "${TOOLCHAIN_REFRESH:-1}" != "1" ]] && toolchain_ready; then
     echo "Reuse existing toolchain by request (TOOLCHAIN_REFRESH=0)."
@@ -726,6 +745,7 @@ run_tool() {
   install_python_tools_latest
   install_nasm_latest
   install_xpack_mingw
+  if [[ "$TOOLCHAIN_FLAVOR" == gcc16-mingw ]]; then install_gcc16_mingw; fi
   install_llvm_mingw
   install_llvm_linux
   install_7zip_latest
@@ -795,6 +815,10 @@ EOF
     xpack-mingw64-gcc)
       "$XPACK_MINGW_ROOT/bin/$TARGET-gcc" --version | head -n 1 || true
       "$XPACK_MINGW_ROOT/bin/$TARGET-g++" --version | head -n 1 || true
+      ;;
+    gcc16-mingw)
+      "$(gcc16_mingw_prefix)/bin/$TARGET-gcc" --version | sed -n '1p'
+      "$(gcc16_mingw_prefix)/bin/$TARGET-g++" --version | sed -n '1p'
       ;;
     system)
       x86_64-w64-mingw32-gcc-win32 --version | head -n 1 || true
@@ -1298,7 +1322,7 @@ checkout_stable() {
   echo "     -> $name: source=$remote_url, ref=$tag, commit=$commit_hash"
 }
 
-full_verify_main_checkout() {
+full_verify_branch_checkout() {
   local name="$1" repo_dir="$2" git_dir state index_flags
   verify_source_repo_clean "$repo_dir" || return 1
   git_dir="$(git -C "$repo_dir" rev-parse --absolute-git-dir)" || return 1
@@ -1316,11 +1340,11 @@ full_verify_main_checkout() {
   fi
 }
 
-# These two projects track official main, independently of the user's origin.
+# Resolve the configured branch from the official URL independently of origin.
 # The per-commit ref records an observed official selection for later builds;
 # it never moves a user branch or an origin remote-tracking ref.
-full_update_official_main() {
-  local name="$1" repo_dir="$2" url="${URLS[$1]}"
+full_update_official_branch() {
+  local name="$1" repo_dir="$2" url="${URLS[$1]}" upstream_branch="${TAG_REGEX[$1]}"
   local refs sha ref extra expected="" current actual initial_branch branch
   local record_ref recorded url_key resolved_url mode fetched=0 tree
   local GIT_NO_REPLACE_OBJECTS=1
@@ -1332,26 +1356,26 @@ full_update_official_main() {
     echo "$name official URL is rewritten by Git configuration; refusing selection" >&2
     return 1
   }
-  echo "===> resolve $name $url refs/heads/main"
+  echo "===> resolve $name $url refs/heads/$upstream_branch"
   refs="$(full_ls_remote_retry "$url" --heads --refs)" || {
-    echo "$name official main is unavailable; refusing offline or tag fallback" >&2
+    echo "$name official $upstream_branch is unavailable; refusing offline or tag fallback" >&2
     return 1
   }
   while IFS=$'\t' read -r sha ref extra; do
-    [[ "$ref" == refs/heads/main ]] || continue
+    [[ "$ref" == "refs/heads/$upstream_branch" ]] || continue
     if [[ -n "$expected" || -n "$extra" || ! "$sha" =~ ^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$ ]]; then
-      echo "$name official main has an invalid or ambiguous object ID" >&2
+      echo "$name official $upstream_branch has an invalid or ambiguous object ID" >&2
       return 1
     fi
     expected="${sha,,}"
   done <<< "$refs"
   [[ -n "$expected" ]] || {
-    echo "$name official refs/heads/main not found; refusing offline or tag fallback" >&2
+    echo "$name official refs/heads/$upstream_branch not found; refusing offline or tag fallback" >&2
     return 1
   }
 
   clone_if_missing "$name" || return 1
-  full_verify_main_checkout "$name" "$repo_dir" || return 1
+  full_verify_branch_checkout "$name" "$repo_dir" || return 1
   resolved_url="$(git -C "$repo_dir" ls-remote --get-url "$url")" || return 1
   [[ "$resolved_url" == "$url" ]] || {
     echo "$name official URL is rewritten by source Git configuration; refusing fetch" >&2
@@ -1363,7 +1387,7 @@ full_update_official_main() {
   url_key="$(printf '%s' "$url" | sha256sum)" || return 1
   url_key="${url_key%% *}"
   [[ "$url_key" =~ ^[0-9a-f]{64}$ ]] || return 1
-  record_ref="refs/ffbuild/official-main/$name/$url_key/$expected"
+  record_ref="refs/ffbuild/official-$upstream_branch/$name/$url_key/$expected"
   if git -C "$repo_dir" symbolic-ref -q "$record_ref" >/dev/null 2>&1; then
     echo "$name selection record is a symbolic ref; preserving it" >&2
     return 1
@@ -1393,11 +1417,11 @@ full_update_official_main() {
   [[ "$fetched" == 1 ]] || return 1
   actual="$(git -C "$repo_dir" rev-parse --verify "$expected^{commit}")" || return 1
   [[ "$actual" == "$expected" && "$(git -C "$repo_dir" cat-file -t "$expected")" == commit ]] || {
-    echo "$name fetched object is not the selected main commit" >&2
+    echo "$name fetched object is not the selected $upstream_branch commit" >&2
     return 1
   }
   GIT_NO_REPLACE_OBJECTS=1 git -C "$repo_dir" merge-base --is-ancestor "$current" "$expected" || {
-    echo "$name cannot fast-forward the current checkout to official main; preserving it" >&2
+    echo "$name cannot fast-forward the current checkout to official $upstream_branch; preserving it" >&2
     return 1
   }
 
@@ -1406,11 +1430,11 @@ full_update_official_main() {
   for sha in "$current" "$expected"; do
     tree="$(git -C "$repo_dir" ls-tree -r "$sha")" || return 1
     if grep -q '^160000 ' <<< "$tree"; then
-      echo "$name contains submodules; refusing an unattended main update" >&2
+      echo "$name contains submodules; refusing an unattended branch update" >&2
       return 1
     fi
   done
-  full_verify_main_checkout "$name" "$repo_dir" || return 1
+  full_verify_branch_checkout "$name" "$repo_dir" || return 1
   actual="$(git -C "$repo_dir" rev-parse --verify 'HEAD^{commit}')" || return 1
   branch="$(git -C "$repo_dir" symbolic-ref -q HEAD || true)"
   [[ "$actual" == "$current" && "$branch" == "$initial_branch" ]] || {
@@ -1425,7 +1449,7 @@ full_update_official_main() {
   if [[ -z "$recorded" ]]; then
     git -C "$repo_dir" update-ref --no-deref "$record_ref" "$expected" "" || return 1
   fi
-  echo "     -> $name: source=$url, ref=refs/heads/main, commit=$expected"
+  echo "     -> $name: source=$url, ref=refs/heads/$upstream_branch, commit=$expected"
 }
 
 update_one() {
@@ -1437,11 +1461,11 @@ update_one() {
   if [[ -e "$repo_dir" || -L "$repo_dir" ]]; then
     verify_source_repo_clean "$repo_dir" || return 1
     case "$name" in
-      libaom|svtav1) full_verify_main_checkout "$name" "$repo_dir" || return 1 ;;
+      libaom|svtav1|vvenc) full_verify_branch_checkout "$name" "$repo_dir" || return 1 ;;
     esac
   fi
   case "$name" in
-    libaom|svtav1) full_update_official_main "$name" "$repo_dir"; return $? ;;
+    libaom|svtav1|vvenc) full_update_official_branch "$name" "$repo_dir"; return $? ;;
   esac
   clone_if_missing "$name" || return 1
 
@@ -1514,6 +1538,7 @@ run_update() {
     brotli
     dav1d
     svtav1
+    vvenc
     libvpl
     x264
     x265
@@ -1565,7 +1590,7 @@ run_update() {
     repo_dir="$(ffbuild_source_dir "$r")" || return 1
     if [[ -e "$repo_dir" || -L "$repo_dir" ]]; then
       case "$r" in
-        libaom|svtav1) full_verify_main_checkout "$r" "$repo_dir" || return 1 ;;
+        libaom|svtav1|vvenc) full_verify_branch_checkout "$r" "$repo_dir" || return 1 ;;
         *) verify_source_repo_clean "$repo_dir" || return 1 ;;
       esac
     fi
@@ -1635,6 +1660,7 @@ normalize_stage() {
     jxrlib|jxr|jpegxr) echo "jxrlib" ;;
     dav1d) echo "dav1d" ;;
     svtav1|svt-av1|svt) echo "svtav1" ;;
+    vvenc|libvvenc) echo "vvenc" ;;
     libvpl|vpl) echo "libvpl" ;;
     x264) echo "x264" ;;
     x265) echo "x265" ;;
@@ -1903,7 +1929,10 @@ meson_quote_array() {
 
 write_meson_cross() {
   local meson_lto=false meson_lto_mode=default
-  if [[ "$LTO_ENABLE" == "1" ]]; then meson_lto=true; meson_lto_mode=thin; fi
+  if [[ "$LTO_ENABLE" == "1" ]]; then
+    meson_lto=true
+    [[ "$TOOLCHAIN_FLAVOR" == gcc16-mingw ]] || meson_lto_mode=thin
+  fi
 
   cat > "$BUILDROOT/mingw-cross.txt" <<EOF
 [binaries]
@@ -2061,10 +2090,20 @@ build_meson() {
 }
 
 setup_build_env() {
+  local gcc16_prefix archive_prefix="$TARGET"
   export PATH="$TOOLCHAIN_BIN:$CMAKE_ROOT/bin:$NINJA_ROOT/bin:$PYTOOLS_ROOT/bin:$NASM_ROOT/bin:$HOME/.local/bin:$PREFIX/bin:$PATH"
   case "$TOOLCHAIN_FLAVOR" in
     llvm-mingw) export PATH="$LLVM_MINGW_ROOT/bin:$PATH" ;;
     xpack-mingw64-gcc) export PATH="$XPACK_MINGW_ROOT/bin:$PATH" ;;
+    gcc16-mingw)
+      [[ "$LTO_ENABLE" == 1 ]] || { echo 'The GCC 16 profile requires LTO_ENABLE=1.' >&2; return 1; }
+      gcc16_prefix="$(gcc16_mingw_prefix 2>/dev/null)" || {
+        echo 'GCC 16 toolchain missing or invalid. Run ./ffmpeg.sh tool gcc16.' >&2
+        return 1
+      }
+      export PATH="$gcc16_prefix/bin:$PATH"
+      archive_prefix="$TARGET-gcc"
+      ;;
   esac
 
   need_cmd python3
@@ -2087,11 +2126,11 @@ setup_build_env() {
       if [[ -n "${DLLTOOL:-}" ]]; then DLLTOOL="$(canonical_tool "$DLLTOOL")"; else DLLTOOL="$(first_tool "${TARGET}-dlltool" llvm-dlltool)"; fi
       TOOLCHAIN_EXTRA_LIBS="${TOOLCHAIN_EXTRA_LIBS:-}"
       ;;
-    xpack-mingw64-gcc)
+    xpack-mingw64-gcc|gcc16-mingw)
       CC="$(canonical_tool "${CC:-${TARGET}-gcc}")"
       CXX="$(canonical_tool "${CXX:-${TARGET}-g++}")"
-      AR="$(canonical_tool "${AR:-${TARGET}-ar}")"
-      RANLIB="$(canonical_tool "${RANLIB:-${TARGET}-ranlib}")"
+      AR="$(canonical_tool "${AR:-$archive_prefix-ar}")"
+      RANLIB="$(canonical_tool "${RANLIB:-$archive_prefix-ranlib}")"
       STRIP="$(canonical_tool "${STRIP:-${TARGET}-strip}")"
       WINDRES="$(canonical_tool "${WINDRES:-${TARGET}-windres}")"
       DLLTOOL="$(canonical_tool "${DLLTOOL:-${TARGET}-dlltool}")"
@@ -2127,7 +2166,10 @@ setup_build_env() {
     COMMON_OPT_FLAGS+=" $CPU_FLAGS"
   fi
   if [[ "$SECTION_GC_ENABLE" == "1" ]]; then
-    COMMON_OPT_FLAGS+=" -ffunction-sections -fdata-sections"
+    COMMON_OPT_FLAGS+=" -ffunction-sections"
+    if [[ "$TOOLCHAIN_FLAVOR" != gcc16-mingw ]]; then
+      COMMON_OPT_FLAGS+=" -fdata-sections"
+    fi
     LDFLAGS_BASE="-Wl,--gc-sections"
   else
     LDFLAGS_BASE=""
@@ -2135,6 +2177,14 @@ setup_build_env() {
   if [[ "$LTO_ENABLE" == "1" ]]; then
     COMMON_OPT_FLAGS+=" $LTO_FLAGS"
     LDFLAGS_BASE+=" $LTO_FLAGS"
+  fi
+  if [[ "$TOOLCHAIN_FLAVOR" == gcc16-mingw ]]; then
+    # Avoid wide auto-vectorization and struct moves on the Win64 stack
+    # (GCC PR target/54412). Explicit SIMD kernels still use their own ISA.
+    COMMON_OPT_FLAGS+=" -mprefer-vector-width=128 -mmove-max=128"
+    # MinGW GCC puts per-variable zero-initialized data in file-backed .data.
+    COMMON_OPT_FLAGS+=" -fno-data-sections"
+    LDFLAGS_BASE+=" -fuse-linker-plugin"
   fi
   # Control Flow Guard: -mguard=cf emits the guard tables, the linker flag sets
   # IMAGE_DLLCHARACTERISTICS_GUARD_CF so the loader validates indirect calls.
@@ -2179,9 +2229,15 @@ require_wsl_tool() {
 
 find_runtime_dll() {
   local dll="$1" dir found
-  for dir in \
-    "$PREFIX/bin" \
-    "$LLVM_MINGW_ROOT/bin" "$LLVM_MINGW_ROOT/$TARGET/bin" "$(dirname "$CC")"; do
+  local compiler_bin
+  compiler_bin="$(dirname "$CC")"
+  local -a runtime_dirs
+  if [[ "$TOOLCHAIN_FLAVOR" == gcc16-mingw ]]; then
+    runtime_dirs=("$compiler_bin/../$TARGET/bin" "$compiler_bin/../$TARGET/lib" "$compiler_bin")
+  else
+    runtime_dirs=("$LLVM_MINGW_ROOT/bin" "$LLVM_MINGW_ROOT/$TARGET/bin" "$compiler_bin")
+  fi
+  for dir in "$PREFIX/bin" "${runtime_dirs[@]}"; do
     [[ -d "$dir" ]] || continue
     found="$(find "$dir" -maxdepth 1 -type f -iname "$dll" -print -quit 2>/dev/null || true)"
     if [[ -n "$found" ]]; then
@@ -2361,7 +2417,7 @@ verify_full_ffmpeg_config() {
       
     CONFIG_ICONV CONFIG_LIBPLACEBO_FILTER CONFIG_VULKAN
     CONFIG_LIBVPL CONFIG_AV1_QSV_ENCODER CONFIG_HEVC_QSV_ENCODER
-    CONFIG_LIBAOM_AV1_ENCODER CONFIG_LIBSVTAV1_ENCODER
+    CONFIG_LIBAOM_AV1_ENCODER CONFIG_LIBSVTAV1_ENCODER CONFIG_LIBVVENC CONFIG_LIBVVENC_ENCODER
     CONFIG_LIBX264_ENCODER CONFIG_LIBX264RGB_ENCODER CONFIG_LIBX265_ENCODER
     CONFIG_LIBVMAF_FILTER CONFIG_LIBJXL_DECODER CONFIG_LIBJXL_ANIM_DECODER
     CONFIG_LIBJXR CONFIG_LIBJXR_DECODER CONFIG_IMAGE2_DEMUXER CONFIG_IMAGE_JPEGXR_PIPE_DEMUXER
@@ -2496,6 +2552,7 @@ verify_encoder_bitdepths() {
   encoder_bitdepth_smoke "$ffmpeg" libaom-av1 yuv420p12le
   encoder_bitdepth_smoke "$ffmpeg" libsvtav1 yuv420p
   encoder_bitdepth_smoke "$ffmpeg" libsvtav1 yuv420p10le
+  encoder_bitdepth_smoke "$ffmpeg" libvvenc yuv420p10le
 }
 
 verify_dolby_vision_support() {
@@ -2589,6 +2646,11 @@ verify_vmaf() {
   echo "== Verify CPU VMAF default and v1 models =="
   filters="$("$ffmpeg" -hide_banner -filters 2>/dev/null)"
   grep -q 'libvmaf' <<<"$filters" || { echo "libvmaf filter is missing" >&2; exit 1; }
+  "$ffmpeg" -hide_banner -loglevel error \
+    -f lavfi -i 'testsrc2=size=1920x1080:rate=1' \
+    -f lavfi -i 'testsrc2=size=1920x1080:rate=1' \
+    -filter_complex '[0:v][1:v]libvmaf' \
+    -frames:v 1 -f null - >/dev/null
   "$ffmpeg" -hide_banner -loglevel error \
     -f lavfi -i 'testsrc2=size=1920x1080:rate=1' \
     -f lavfi -i 'testsrc2=size=1920x1080:rate=1' \
@@ -2791,6 +2853,7 @@ full_stage_outputs() (
     jxrlib) lib=jxrglue; pc=libjxr; header=jxrlib; outputs+=("$PREFIX/lib/libjpegxr.a") ;;
     dav1d) lib=dav1d; pc=dav1d; header=dav1d ;;
     svtav1) lib=SvtAv1Enc; pc=SvtAv1Enc; header=svt-av1 ;;
+    vvenc) lib=vvenc; pc=libvvenc; header=vvenc ;;
     libvpl) lib=vpl; pc=vpl; header=vpl ;;
     x264) lib=x264; pc=x264; header=x264.h; outputs+=("$PREFIX/include/x264_config.h") ;;
     x265) lib=x265; pc=x265; header=x265.h; outputs+=("$PREFIX/include/x265_config.h") ;;
@@ -3067,6 +3130,7 @@ write_full_manifest() {
   if [[ "$ffmpeg_built" == "1" ]]; then
     manifest_args+=(--validate "FFmpeg stage configured, linked, and its runtime DLL closure was checked")
     manifest_args+=(--validate "Static libjxr JPEG XR decoder is registered; no JPEG XR encoder")
+    manifest_args+=(--validate "VVenC encoded 10-bit 4:2:0 VVC successfully")
   else
     manifest_args+=(--skip "FFmpeg was not relinked; packaged executable/DLL hashes describe the pre-existing Full package, not this library-only build")
   fi
@@ -3354,7 +3418,7 @@ show_help() {
 
 命令:
   all             顺序执行完整构建流程: tool -> update -> build (默认)
-  tool            仅安装本地构建环境与工具链 (包括 MinGW 和 CUDA)
+  tool [gcc16]    安装构建工具；指定 gcc16 时只安装或更新项目的 GCC 16 交叉工具链
   update          仅从官方源或镜像克隆/更新所有依赖库源码
   build [stage]   执行构建；可选 [stage] 从该阶段继续，仅接受一个起始阶段
   build --only stage[,stage...]  仅构建明确列出的库，不自动补齐依赖、不清空安装前缀
@@ -3366,6 +3430,7 @@ show_help() {
   全局安装目录：${GLOBAL_TOOLCHAIN_ROOT:-/usr/local}；可执行文件在 /usr/local/bin
   同步安装最新稳定版 CMake / Ninja / Meson / NASM；apt 只安装 bootstrap 依赖
   可选 GCC：TOOLCHAIN_FLAVOR=system 使用 apt win32；TOOLCHAIN_FLAVOR=xpack-mingw64-gcc 使用 xPack GCC
+  项目 GCC 16：./ffmpeg.sh tool gcc16；使用 TOOLCHAIN_FLAVOR=gcc16-mingw 显式选择 GCC LTO 构建
   跳过 CUDA Toolkit：CUDA_TOOLKIT_ENABLE=0 ./ffmpeg.sh tool
   仅编译且不执行 FFmpeg 程序：FFBUILD_COMPILE_ONLY=1 ./ffmpeg.sh build
   CUDA 设备编译器：CUDA_CLANG=clang-linux，默认 CUDA_ARCH=sm_75
@@ -3373,6 +3438,7 @@ show_help() {
 常见示例:
   $0 all
   $0 tool
+  $0 tool gcc16
   $0 update
   $0 build
   $0 build --ffmpeg
@@ -3401,7 +3467,7 @@ case "$cmd" in
     run_build
     ;;
   tool)
-    run_tool
+    run_tool "$@"
     ;;
   update)
     run_update "${1:-}"

@@ -39,6 +39,10 @@
         echo "缺少 SvtAv1Enc，请先编译 svtav1 阶段"
         exit 1
       }
+      PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" "$PKG_CONFIG" --static --exists libvvenc || {
+        echo "缺少 libvvenc，请先编译 vvenc 阶段" >&2
+        return 1
+      }
       PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" "$PKG_CONFIG" --exists x264 || {
         echo "缺少 x264，请先编译 x264 阶段"
         exit 1
@@ -170,10 +174,17 @@
       local lto_flags=()
       if [[ "$LTO_ENABLE" == "1" ]]; then
         lto_flags=(--enable-lto=thin)
+        if [[ "$TOOLCHAIN_FLAVOR" == gcc16-mingw ]]; then lto_flags=(--enable-lto=auto); fi
+      fi
+      local -a nm_flags=()
+      if [[ "$TOOLCHAIN_FLAVOR" == gcc16-mingw ]]; then
+        local gcc_nm
+        gcc_nm="$(canonical_tool "$TARGET-gcc-nm")" || return 1
+        nm_flags=(--nm="$gcc_nm")
       fi
 
       local policy_flags_text
-      policy_flags_text="$(python3 -I "$SCRIPT_DIR/../lib/feature_policy.py" ffmpeg-flags "$ff_stage")" || return 1
+      policy_flags_text="$(python3 -I "$SCRIPT_DIR/../lib/feature_policy.py" ffmpeg-full-flags "$ff_stage")" || return 1
       local -a policy_flags=()
       mapfile -t policy_flags <<< "$policy_flags_text"
       ensure_host_glslc
@@ -193,6 +204,7 @@
         --ld="$CXX" \
         --ar="$AR" \
         --ranlib="$RANLIB" \
+        "${nm_flags[@]}" \
         --pkg-config="$PKG_CONFIG" \
         --pkg-config-flags=--static \
         --optflags="$CFLAGS" \
@@ -258,6 +270,7 @@
         --enable-libmp3lame \
         --enable-libsoxr \
         --enable-libaom \
+        --enable-libvvenc \
         --enable-libvpx \
         --enable-libopenjpeg \
         --enable-libsrt \
@@ -285,10 +298,20 @@
         --enable-encoder=h264_qsv \
         --enable-encoder=libx264 \
         --enable-encoder=libx265 \
+        --enable-encoder=libvvenc \
         --enable-encoder=libmp3lame \
         --enable-encoder=aac \
         "${policy_flags[@]}"
 
+      if [[ "$TOOLCHAIN_FLAVOR" == gcc16-mingw ]]; then
+        # g++ adds libstdc++ after the LTO inputs. Earlier explicit imports
+        # can conflict with the C++ library definitions in those inputs.
+        sed -Ei '/^EXTRALIBS(-[[:alnum:]_]+)?=/ {
+          :remove_stdlib
+          s/(=|[[:blank:]])-lstdc\+\+([[:blank:]]|$)/\1\2/g
+          t remove_stdlib
+        }' ffbuild/config.mak || return 1
+      fi
       verify_full_ffmpeg_config ffbuild/config.mak "$ff_stage"
       if ! grep -qx 'HAVE_LIBVMAF_PICTURE_CONVERT=yes' ffbuild/config.mak; then
         echo 'Upstream VMAF color support was not enabled; rebuild libvmaf with conversion support' >&2
