@@ -28,6 +28,8 @@
 
 ## 下载与安装
 
+**安装器会先清空目标目录内的全部文件和子目录，失败不回滚。请使用 FFmpeg 专用目录，提前移走需要保留的文件。**
+
 从 [Releases](https://github.com/Dominic485649/ffmpeg-nvenc-lite/releases) 选择版本并查看对应说明。
 
 - 使用该版本提供的 `*-setup.exe` 时，可运行 7-Zip SFX 安装器，选择有写入权限的目录，并决定是否加入当前用户 PATH。
