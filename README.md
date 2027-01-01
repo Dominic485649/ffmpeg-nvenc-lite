@@ -129,7 +129,7 @@ ffmpeg.exe -i input.wav -vn -c:a aac -aac_coder nmr -aac_nmr_speed 0 -b:a 192k o
 | Lite 公共依赖缓存 | `build_shared_deps/` |
 | 最终程序 | **`nvenc/ffmpeg.exe`** |
 
-目标外部依赖为 nv-codec-headers、Opus、SoXR、Shaderc、Vulkan-Headers、LCMS2 和 libplacebo，另有原生 host-glslc 构建阶段。同一工作区内，工具链和编译配置相同的 Lite 公共依赖按内容校验后复用；设置 `FFBUILD_LITE_SHARED_DEPS=0` 可使用私有前缀。构建清单记录实际提交、参数与程序身份。FFmpeg 默认跟踪 `master`。
+目标外部依赖为 nv-codec-headers、Opus、SoXR、Shaderc、Vulkan-Headers、LCMS2 和 libplacebo，另有原生 host-glslc 构建阶段。同一工作区内，工具链和编译配置相同的 Lite 公共依赖按内容校验后复用；设置 `FFBUILD_LITE_SHARED_DEPS=0` 可使用私有前缀。构建清单记录实际提交、参数与程序身份。FFmpeg 跟踪官方 `master`。其他依赖优先使用官方最新兼容稳定版。稳定版超过 12 个月且主分支近 6 个月有代码提交时才切换。
 
 ## FFmpegFreeUI 预设
 
